@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>MCP Client Monitor</title>
+    <link rel="stylesheet" href="./src/style.css" />
+  </head>
+  <body>
+    <div id="app">
+      <!-- Connection sidebar -->
+      <aside id="sidebar">
+        <header class="side-head">
+          <h1>MCP Client</h1>
+          <span id="conn-badge" class="badge off">disconnected</span>
+        </header>
+
+        <section class="side-section">
+          <h2>Transport</h2>
+          <div class="seg" id="transport-seg">
+            <button type="button" data-transport="stdio" class="active">STDIO</button>
+            <button type="button" data-transport="http">HTTP</button>
+            <button type="button" data-transport="sse">SSE</button>
+          </div>
+
+          <form id="connect-form">
+            <div class="fields" id="fields-stdio">
+              <label>Command
+                <input id="stdio-command" placeholder="npx" autocomplete="off" spellcheck="false" />
+              </label>
+              <label>Args
+                <input id="stdio-args" placeholder="-y @modelcontextprotocol/server-everything" autocomplete="off" spellcheck="false" />
+              </label>
+              <label>Env <span class="hint">KEY=VALUE, one per line</span>
+                <textarea id="stdio-env" rows="3" spellcheck="false" placeholder="DEBUG=1"></textarea>
+              </label>
+            </div>
+            <div class="fields hidden" id="fields-http">
+              <label>URL
+                <input id="http-url" placeholder="http://localhost:3000/mcp" autocomplete="off" spellcheck="false" />
+              </label>
+              <label>Headers <span class="hint">Header: Value, one per line</span>
+                <textarea id="http-headers" rows="3" spellcheck="false" placeholder="Authorization: Bearer ..."></textarea>
+              </label>
+            </div>
+            <div class="row">
+              <button type="submit" id="connect-btn" class="primary">Connect</button>
+              <button type="button" id="disconnect-btn" class="ghost" disabled>Disconnect</button>
+            </div>
+            <p id="connect-error" class="error hidden"></p>
+          </form>
+        </section>
+
+        <section class="side-section" id="server-section">
+          <h2>Server</h2>
+          <div id="server-card" class="card muted-card">
+            <p class="muted">Not connected.</p>
+          </div>
+          <button type="button" id="refresh-tools-btn" class="ghost small" disabled>Refresh tools</button>
+        </section>
+
+        <footer class="side-foot muted" id="app-foot"></footer>
+      </aside>
+
+      <!-- Main area -->
+      <main id="main">
+        <nav id="tabs" class="tabs">
+          <button type="button" data-tab="tools" class="active">Tools <span id="tab-count-tools" class="count"></span></button>
+          <button type="button" data-tab="resources">Resources <span id="tab-count-resources" class="count"></span></button>
+          <button type="button" data-tab="prompts">Prompts <span id="tab-count-prompts" class="count"></span></button>
+          <button type="button" data-tab="history">History <span id="tab-count-history" class="count"></span></button>
+          <button type="button" data-tab="log">Log</button>
+        </nav>
+
+        <!-- Tools -->
+        <section class="tab-pane active" id="pane-tools">
+          <div class="list-col">
+            <div class="list-toolbar">
+              <input id="tool-search" placeholder="Filter tools…" autocomplete="off" />
+              <button type="button" id="tools-refresh" class="ghost small" title="Refresh">⟳</button>
+            </div>
+            <ul id="tool-list" class="item-list"></ul>
+          </div>
+          <div class="detail-col" id="tool-detail">
+            <p class="muted pad">Select a tool to inspect and run it.</p>
+          </div>
+        </section>
+
+        <!-- Resources -->
+        <section class="tab-pane" id="pane-resources">
+          <div class="list-col">
+            <div class="list-toolbar">
+              <input id="resource-search" placeholder="Filter resources…" autocomplete="off" />
+              <button type="button" id="resources-refresh" class="ghost small" title="Refresh">⟳</button>
+            </div>
+            <ul id="resource-list" class="item-list"></ul>
+          </div>
+          <div class="detail-col" id="resource-detail">
+            <p class="muted pad">Select a resource to read it.</p>
+          </div>
+        </section>
+
+        <!-- Prompts -->
+        <section class="tab-pane" id="pane-prompts">
+          <div class="list-col">
+            <div class="list-toolbar">
+              <input id="prompt-search" placeholder="Filter prompts…" autocomplete="off" />
+              <button type="button" id="prompts-refresh" class="ghost small" title="Refresh">⟳</button>
+            </div>
+            <ul id="prompt-list" class="item-list"></ul>
+          </div>
+          <div class="detail-col" id="prompt-detail">
+            <p class="muted pad">Select a prompt to render it.</p>
+          </div>
+        </section>
+
+        <!-- History -->
+        <section class="tab-pane" id="pane-history">
+          <div class="single-col">
+            <div class="list-toolbar">
+              <span class="muted">Tool call history</span>
+              <button type="button" id="history-clear" class="ghost small">Clear</button>
+            </div>
+            <ul id="history-list" class="item-list"></ul>
+          </div>
+        </section>
+
+        <!-- Log -->
+        <section class="tab-pane" id="pane-log">
+          <div class="single-col">
+            <div class="list-toolbar">
+              <span class="muted">Server &amp; connection log</span>
+              <button type="button" id="log-clear" class="ghost small">Clear</button>
+            </div>
+            <ul id="log-list" class="log-list"></ul>
+          </div>
+        </section>
+      </main>
+    </div>
+    <script type="module" src="./src/main.ts"></script>
+  </body>
+</html>

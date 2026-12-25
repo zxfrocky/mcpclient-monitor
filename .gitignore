@@ -1,0 +1,13 @@
+node_modules/
+/dist/
+/build/
+/.mygo/
+mygo_windows_*.syso
+
+# Compiled binaries
+*.exe
+*.test
+
+# OS junk
+Thumbs.db
+.DS_Store

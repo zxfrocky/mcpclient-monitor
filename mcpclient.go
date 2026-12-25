@@ -1,0 +1,532 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/egoist/mygo"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+// TransportKind selects how the client reaches the server.
+type TransportKind string
+
+const (
+	// TransportStdio runs a local command and talks over stdin/stdout.
+	TransportStdio TransportKind = "stdio"
+	// TransportHTTP connects to a streamable HTTP endpoint.
+	TransportHTTP TransportKind = "http"
+	// TransportSSE connects to a legacy HTTP SSE endpoint.
+	TransportSSE TransportKind = "sse"
+)
+
+// ConnectConfig describes one connection attempt.
+type ConnectConfig struct {
+	// Transport selects stdio, http or sse.
+	Transport TransportKind `json:"transport"`
+	// Command is the executable to run for the stdio transport.
+	Command string `json:"command,omitempty"`
+	// Args are the arguments passed to Command.
+	Args []string `json:"args,omitempty"`
+	// Env holds extra KEY=VALUE variables for the stdio transport.
+	Env []string `json:"env,omitempty"`
+	// URL is the server endpoint for the http and sse transports.
+	URL string `json:"url,omitempty"`
+	// Headers are extra HTTP headers for the http and sse transports.
+	Headers map[string]string `json:"headers,omitempty"`
+}
+
+// ServerInfo describes the connected server.
+type ServerInfo struct {
+	Name            string `json:"name"`
+	Version         string `json:"version"`
+	ProtocolVersion string `json:"protocolVersion"`
+	Instructions    string `json:"instructions,omitempty"`
+	Transport       string `json:"transport"`
+	ConnectedAt     string `json:"connectedAt"`
+}
+
+// ToolInfo is a tool offered by the server.
+type ToolInfo struct {
+	Name        string         `json:"name"`
+	Title       string         `json:"title,omitempty"`
+	Description string         `json:"description,omitempty"`
+	InputSchema map[string]any `json:"inputSchema,omitempty"`
+}
+
+// ContentBlock is one content item of a tool result or prompt message.
+type ContentBlock struct {
+	Type     string `json:"type"`
+	Text     string `json:"text,omitempty"`
+	MimeType string `json:"mimeType,omitempty"`
+	URI      string `json:"uri,omitempty"`
+	Data     string `json:"data,omitempty"` // base64, for image/audio
+}
+
+// CallResult is the outcome of one tool call.
+type CallResult struct {
+	ToolName         string         `json:"toolName"`
+	IsError          bool           `json:"isError"`
+	Content          []ContentBlock `json:"content"`
+	Structured       any            `json:"structured,omitempty"`
+	DurationMS       int64          `json:"durationMs"`
+	Raw              string         `json:"raw"`
+}
+
+// ResourceInfo is a resource offered by the server.
+type ResourceInfo struct {
+	URI         string `json:"uri"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	MimeType    string `json:"mimeType,omitempty"`
+}
+
+// ResourceContent is the content of one read resource.
+type ResourceContent struct {
+	URI      string `json:"uri"`
+	MimeType string `json:"mimeType,omitempty"`
+	Text     string `json:"text,omitempty"`
+	Blob     string `json:"blob,omitempty"` // base64
+}
+
+// ReadResourceResult is the outcome of reading a resource.
+type ReadResourceResult struct {
+	Contents []ResourceContent `json:"contents"`
+}
+
+// PromptArgInfo describes one argument of a prompt.
+type PromptArgInfo struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Required    bool   `json:"required"`
+}
+
+// PromptInfo is a prompt offered by the server.
+type PromptInfo struct {
+	Name        string          `json:"name"`
+	Title       string          `json:"title,omitempty"`
+	Description string          `json:"description,omitempty"`
+	Arguments   []PromptArgInfo `json:"arguments,omitempty"`
+}
+
+// PromptMessage is one message of a rendered prompt.
+type PromptMessage struct {
+	Role    string       `json:"role"`
+	Content ContentBlock `json:"content"`
+}
+
+// Events sent to the page when the connection changes on its own.
+var (
+	// ToolsChanged is emitted when the server notifies tools/list changed.
+	ToolsChanged = mygo.NewEvent[struct{}]("toolsChanged")
+	// ResourcesChanged is emitted when the server notifies resources changed.
+	ResourcesChanged = mygo.NewEvent[struct{}]("resourcesChanged")
+	// PromptsChanged is emitted when the server notifies prompts changed.
+	PromptsChanged = mygo.NewEvent[struct{}]("promptsChanged")
+	// ServerLog is emitted for logging/message notifications.
+	ServerLog = mygo.NewEvent[string]("serverLog")
+)
+
+// Mcp is the MCP client service the page calls.
+type Mcp struct {
+	mu         sync.Mutex
+	session    *mcp.ClientSession
+	client     *mcp.Client
+	info       *ServerInfo
+	connecting bool
+	window     *mygo.Window
+}
+
+func newMcp() *Mcp {
+	return &Mcp{}
+}
+
+// headerClient wraps http.DefaultTransport to add fixed headers.
+func headerClient(headers map[string]string) *http.Client {
+	return &http.Client{
+		Transport: headerRoundTripper{base: http.DefaultTransport, headers: headers},
+	}
+}
+
+type headerRoundTripper struct {
+	base    http.RoundTripper
+	headers map[string]string
+}
+
+func (h headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	for k, v := range h.headers {
+		req.Header.Set(k, v)
+	}
+	return h.base.RoundTrip(req)
+}
+
+// Connect starts a session with the server described by cfg. The handshake
+// runs without the lock, so a hung server freezes only this call, not the
+// rest of the service.
+func (m *Mcp) Connect(ctx context.Context, cfg ConnectConfig) (*ServerInfo, error) {
+	m.mu.Lock()
+	if m.session != nil {
+		name, version := m.info.Name, m.info.Version
+		m.mu.Unlock()
+		return nil, fmt.Errorf("already connected to %s %s; disconnect first", name, version)
+	}
+	if m.connecting {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("a connection attempt is already in progress")
+	}
+	m.connecting = true
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		m.connecting = false
+		m.mu.Unlock()
+	}()
+
+	var transport mcp.Transport
+	switch cfg.Transport {
+	case TransportStdio, "": // stdio is the default
+		if cfg.Command == "" {
+			return nil, fmt.Errorf("stdio transport needs a command")
+		}
+		cmd := exec.Command(cfg.Command, cfg.Args...)
+		cmd.Env = append(os.Environ(), cfg.Env...)
+		// The MCP spec makes a stdio server's stderr its logging channel;
+		// surface it in the log pane instead of discarding it.
+		if stderr, err := cmd.StderrPipe(); err == nil {
+			go func() {
+				sc := bufio.NewScanner(stderr)
+				for sc.Scan() {
+					m.emitVal(ServerLog, "[stderr] "+sc.Text())
+				}
+			}()
+		}
+		transport = &mcp.CommandTransport{Command: cmd}
+	case TransportHTTP:
+		if cfg.URL == "" {
+			return nil, fmt.Errorf("http transport needs a URL")
+		}
+		transport = &mcp.StreamableClientTransport{
+			Endpoint:   cfg.URL,
+			HTTPClient: headerClient(cfg.Headers),
+		}
+	case TransportSSE:
+		if cfg.URL == "" {
+			return nil, fmt.Errorf("sse transport needs a URL")
+		}
+		transport = &mcp.SSEClientTransport{
+			Endpoint:   cfg.URL,
+			HTTPClient: headerClient(cfg.Headers),
+		}
+	default:
+		return nil, fmt.Errorf("unknown transport %q", cfg.Transport)
+	}
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "mcpclient-monitor", Version: "0.1.0"}, &mcp.ClientOptions{
+		ToolListChangedHandler:     func(context.Context, *mcp.ToolListChangedRequest) { m.emit(ToolsChanged) },
+		PromptListChangedHandler:   func(context.Context, *mcp.PromptListChangedRequest) { m.emit(PromptsChanged) },
+		ResourceListChangedHandler: func(context.Context, *mcp.ResourceListChangedRequest) { m.emit(ResourcesChanged) },
+		LoggingMessageHandler: func(_ context.Context, req *mcp.LoggingMessageRequest) {
+			m.emitVal(ServerLog, formatLogData(req.Params.Level, req.Params.Data))
+		},
+	})
+	session, err := client.Connect(ctx, transport, nil)
+	if err != nil {
+		return nil, fmt.Errorf("connect: %w", err)
+	}
+
+	init := session.InitializeResult()
+	info := &ServerInfo{
+		ProtocolVersion: init.ProtocolVersion,
+		Instructions:    init.Instructions,
+		Transport:       string(cfg.Transport),
+		ConnectedAt:     time.Now().Format(time.RFC3339),
+	}
+	if init.ServerInfo != nil {
+		info.Name = init.ServerInfo.Name
+		info.Version = init.ServerInfo.Version
+	}
+	if info.Name == "" {
+		info.Name = "(unnamed server)"
+	}
+	if info.Transport == "" {
+		info.Transport = string(TransportStdio)
+	}
+	m.mu.Lock()
+	m.session = session
+	m.client = client
+	m.info = info
+	m.mu.Unlock()
+	return info, nil
+}
+
+// Disconnect closes the session, if any. The lock is not held while the
+// session closes: Close waits for notification handlers to finish, and the
+// handlers take the same lock to emit their events.
+func (m *Mcp) Disconnect() error {
+	m.mu.Lock()
+	session := m.session
+	m.session = nil
+	m.client = nil
+	m.info = nil
+	m.mu.Unlock()
+	if session == nil {
+		return nil
+	}
+	return session.Close()
+}
+
+// Status returns the connected server, or null.
+func (m *Mcp) Status() *ServerInfo {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.info
+}
+
+// ListTools returns the server's tools, following list pagination.
+func (m *Mcp) ListTools(ctx context.Context) ([]ToolInfo, error) {
+	m.mu.Lock()
+	session := m.session
+	m.mu.Unlock()
+	if session == nil {
+		return nil, fmt.Errorf("not connected")
+	}
+	var tools []ToolInfo
+	for t, err := range session.Tools(ctx, nil) {
+		if err != nil {
+			return nil, err
+		}
+		info := ToolInfo{
+			Name:        t.Name,
+			Title:       t.Title,
+			Description: t.Description,
+		}
+		if info.Title == "" && t.Annotations != nil {
+			info.Title = t.Annotations.Title
+		}
+		if schema, ok := t.InputSchema.(map[string]any); ok {
+			info.InputSchema = schema
+		} else if t.InputSchema != nil {
+			// Round-trip unusual schema values so the page still gets JSON.
+			if b, err := json.Marshal(t.InputSchema); err == nil {
+				_ = json.Unmarshal(b, &info.InputSchema)
+			}
+		}
+		tools = append(tools, info)
+	}
+	return tools, nil
+}
+
+// CallTool calls the named tool. argsJSON holds a JSON object of arguments,
+// or "" for none. It is passed through as raw JSON so large integers keep
+// their exact digits.
+func (m *Mcp) CallTool(ctx context.Context, name, argsJSON string) (*CallResult, error) {
+	m.mu.Lock()
+	session := m.session
+	m.mu.Unlock()
+	if session == nil {
+		return nil, fmt.Errorf("not connected")
+	}
+	var args json.RawMessage
+	if strings.TrimSpace(argsJSON) != "" {
+		if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
+			return nil, fmt.Errorf("arguments are not valid JSON: %w", err)
+		}
+	}
+	start := time.Now()
+	result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+	duration := time.Since(start)
+	if err != nil {
+		return nil, err
+	}
+	raw, _ := json.MarshalIndent(result, "", "  ")
+	cr := &CallResult{
+		ToolName:   name,
+		IsError:    result.IsError,
+		Content:    contentBlocks(result.Content),
+		DurationMS: duration.Milliseconds(),
+		Raw:        string(raw),
+	}
+	if result.StructuredContent != nil {
+		cr.Structured = result.StructuredContent
+	}
+	return cr, nil
+}
+
+// ListResources returns the server's resources, following list pagination.
+func (m *Mcp) ListResources(ctx context.Context) ([]ResourceInfo, error) {
+	m.mu.Lock()
+	session := m.session
+	m.mu.Unlock()
+	if session == nil {
+		return nil, fmt.Errorf("not connected")
+	}
+	var resources []ResourceInfo
+	for r, err := range session.Resources(ctx, nil) {
+		if err != nil {
+			return nil, err
+		}
+		resources = append(resources, ResourceInfo{
+			URI:         r.URI,
+			Name:        r.Name,
+			Description: r.Description,
+			MimeType:    r.MIMEType,
+		})
+	}
+	return resources, nil
+}
+
+// ReadResource reads one resource by URI.
+func (m *Mcp) ReadResource(ctx context.Context, uri string) (*ReadResourceResult, error) {
+	m.mu.Lock()
+	session := m.session
+	m.mu.Unlock()
+	if session == nil {
+		return nil, fmt.Errorf("not connected")
+	}
+	result, err := session.ReadResource(ctx, &mcp.ReadResourceParams{URI: uri})
+	if err != nil {
+		return nil, err
+	}
+	contents := make([]ResourceContent, 0, len(result.Contents))
+	for _, c := range result.Contents {
+		rc := ResourceContent{URI: c.URI, MimeType: c.MIMEType, Text: c.Text}
+		if len(c.Blob) > 0 {
+			// The SDK decodes the wire base64 into raw bytes; re-encode it.
+			rc.Blob = base64.StdEncoding.EncodeToString(c.Blob)
+		}
+		contents = append(contents, rc)
+	}
+	return &ReadResourceResult{Contents: contents}, nil
+}
+
+// ListPrompts returns the server's prompts, following list pagination.
+func (m *Mcp) ListPrompts(ctx context.Context) ([]PromptInfo, error) {
+	m.mu.Lock()
+	session := m.session
+	m.mu.Unlock()
+	if session == nil {
+		return nil, fmt.Errorf("not connected")
+	}
+	var prompts []PromptInfo
+	for p, err := range session.Prompts(ctx, nil) {
+		if err != nil {
+			return nil, err
+		}
+		pi := PromptInfo{Name: p.Name, Title: p.Title, Description: p.Description}
+		for _, a := range p.Arguments {
+			pi.Arguments = append(pi.Arguments, PromptArgInfo{
+				Name:        a.Name,
+				Description: a.Description,
+				Required:    a.Required,
+			})
+		}
+		prompts = append(prompts, pi)
+	}
+	return prompts, nil
+}
+
+// GetPrompt renders the named prompt. argsJSON holds a JSON object of
+// argument values, or "" for none.
+func (m *Mcp) GetPrompt(ctx context.Context, name, argsJSON string) ([]PromptMessage, error) {
+	m.mu.Lock()
+	session := m.session
+	m.mu.Unlock()
+	if session == nil {
+		return nil, fmt.Errorf("not connected")
+	}
+	var args map[string]string
+	if strings.TrimSpace(argsJSON) != "" {
+		if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
+			return nil, fmt.Errorf("arguments are not valid JSON: %w", err)
+		}
+	}
+	result, err := session.GetPrompt(ctx, &mcp.GetPromptParams{Name: name, Arguments: args})
+	if err != nil {
+		return nil, err
+	}
+	messages := make([]PromptMessage, 0, len(result.Messages))
+	for _, msg := range result.Messages {
+		messages = append(messages, PromptMessage{
+			Role:    string(msg.Role),
+			Content: contentBlock(msg.Content),
+		})
+	}
+	return messages, nil
+}
+
+// formatLogData renders a logging/message payload: strings as they are,
+// anything else as JSON.
+func formatLogData(level, data any) string {
+	if s, ok := data.(string); ok {
+		return fmt.Sprintf("[%s] %s", level, s)
+	}
+	if b, err := json.Marshal(data); err == nil {
+		return fmt.Sprintf("[%s] %s", level, b)
+	}
+	return fmt.Sprintf("[%s] %v", level, data)
+}
+
+// contentBlocks converts SDK content values to the page's blocks.
+func contentBlocks(contents []mcp.Content) []ContentBlock {
+	blocks := make([]ContentBlock, 0, len(contents))
+	for _, c := range contents {
+		blocks = append(blocks, contentBlock(c))
+	}
+	return blocks
+}
+
+func contentBlock(c mcp.Content) ContentBlock {
+	switch v := c.(type) {
+	case *mcp.TextContent:
+		return ContentBlock{Type: "text", Text: v.Text}
+	case *mcp.ImageContent:
+		return ContentBlock{Type: "image", MimeType: v.MIMEType, Data: base64.StdEncoding.EncodeToString(v.Data)}
+	case *mcp.AudioContent:
+		return ContentBlock{Type: "audio", MimeType: v.MIMEType, Data: base64.StdEncoding.EncodeToString(v.Data)}
+	case *mcp.ResourceLink:
+		return ContentBlock{Type: "resource_link", URI: v.URI, Text: v.Name}
+	case *mcp.EmbeddedResource:
+		b := ContentBlock{Type: "resource"}
+		if r := v.Resource; r != nil {
+			b.URI, b.MimeType, b.Text = r.URI, r.MIMEType, r.Text
+			if len(r.Blob) > 0 {
+				b.Data = base64.StdEncoding.EncodeToString(r.Blob)
+			}
+		}
+		return b
+	default:
+		// Unknown content type: show its JSON.
+		if b, err := json.Marshal(c); err == nil {
+			return ContentBlock{Type: "unknown", Text: string(b)}
+		}
+		return ContentBlock{Type: "unknown"}
+	}
+}
+
+// emit sends an event to the app's window, if it is still open.
+func (m *Mcp) emit(e *mygo.Event[struct{}]) {
+	if w := m.windowOf(); w != nil {
+		_ = e.Emit(w, struct{}{})
+	}
+}
+
+func (m *Mcp) emitVal[T any](e *mygo.Event[T], v T) {
+	if w := m.windowOf(); w != nil {
+		_ = e.Emit(w, v)
+	}
+}
+
+func (m *Mcp) windowOf() *mygo.Window {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.window
+}
