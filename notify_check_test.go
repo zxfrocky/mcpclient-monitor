@@ -48,7 +48,7 @@ func TestToolListChangedNotificationHTTP(t *testing.T) {
 	})
 	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint:   "http://" + ln.Addr().String() + "/mcp",
-		HTTPClient: headerClient(map[string]string{"region_id": "region_001"}),
+		HTTPClient: headerClient(map[string]string{"region_id": "region_001"}, nil),
 	}, nil)
 	if err != nil {
 		t.Fatalf("connect: %v", err)

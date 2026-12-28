@@ -2,10 +2,12 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -174,23 +176,39 @@ func newMcp() *Mcp {
 	return &Mcp{}
 }
 
-// headerClient wraps http.DefaultTransport to add fixed headers.
-func headerClient(headers map[string]string) *http.Client {
+// headerClient wraps http.DefaultTransport to add fixed headers. When
+// onListenEnd is non-nil, the response body of subscriptions/listen POSTs is
+// wrapped so the caller learns when that stream ends: the SDK reports
+// nothing when the server closes it or a restart kills it.
+func headerClient(headers map[string]string, onListenEnd func(reason string)) *http.Client {
 	return &http.Client{
-		Transport: headerRoundTripper{base: http.DefaultTransport, headers: headers},
+		Transport: &headerRoundTripper{base: http.DefaultTransport, headers: headers, onListenEnd: onListenEnd},
 	}
 }
 
 type headerRoundTripper struct {
-	base    http.RoundTripper
-	headers map[string]string
+	base        http.RoundTripper
+	headers     map[string]string
+	onListenEnd func(reason string)
 }
+
+// listenMarker identifies the subscriptions/listen JSON-RPC call in a
+// request body. The call's params are tiny, so only small bodies are
+// sniffed.
+const (
+	listenMarker   = `"subscriptions/listen"`
+	listenSniffMax = 8 << 10
+)
 
 // RoundTrip adds the configured headers to every request. Header names are
 // written exactly as configured: unlike Header.Set, which canonicalizes the
 // name (region_id -> Region_id), the map entry is written directly, so the
 // case the user typed is the case that goes on the wire.
-func (h headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+//
+// It also spots the subscriptions/listen POST (by peeking at the body, which
+// is put back unchanged) and wraps the response body so onListenEnd fires
+// when the stream ends on its own.
+func (h *headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	for k, v := range h.headers {
 		if canonical := http.CanonicalHeaderKey(k); canonical != k {
 			// Drop the canonical spelling so the header is not sent twice.
@@ -198,13 +216,63 @@ func (h headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 		}
 		req.Header[k] = []string{v}
 	}
-	return h.base.RoundTrip(req)
+	listen := false
+	if h.onListenEnd != nil && req.Method == http.MethodPost && req.Body != nil &&
+		req.ContentLength >= 0 && req.ContentLength <= listenSniffMax {
+		body, err := io.ReadAll(req.Body)
+		if err == nil {
+			req.Body = io.NopCloser(bytes.NewReader(body))
+			req.GetBody = func() (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(body)), nil
+			}
+			listen = bytes.Contains(body, []byte(listenMarker))
+		}
+	}
+	resp, err := h.base.RoundTrip(req)
+	if err == nil && listen {
+		resp.Body = &listenBody{rc: resp.Body, onEnd: h.onListenEnd}
+	}
+	return resp, err
+}
+
+// listenBody reports the end of a subscriptions/listen stream. A Read error
+// (EOF included — the server closed the stream) is reported; a plain Close
+// without a prior Read error is the client tearing the session down and
+// stays silent.
+type listenBody struct {
+	rc       io.ReadCloser
+	onEnd    func(reason string)
+	reported bool
+}
+
+func (b *listenBody) Read(p []byte) (int, error) {
+	n, err := b.rc.Read(p)
+	if err != nil && !b.reported {
+		b.reported = true
+		if err == io.EOF {
+			b.onEnd("stream ended by server")
+		} else {
+			b.onEnd(err.Error())
+		}
+	}
+	return n, err
+}
+
+func (b *listenBody) Close() error {
+	b.reported = true // client-initiated teardown: not worth a log line
+	return b.rc.Close()
 }
 
 // dial builds a transport from cfg and runs the MCP handshake. It touches no
 // Mcp state, so both Connect and the watch loop's reconnects can call it.
 func (m *Mcp) dial(ctx context.Context, cfg ConnectConfig) (*mcp.ClientSession, *ServerInfo, error) {
 	var transport mcp.Transport
+	// The SDK reports nothing when the subscriptions/listen stream ends on
+	// its own (server shutdown or restart); watch it here so the log pane
+	// shows it.
+	onListenEnd := func(reason string) {
+		m.emitVal(ServerLog, "subscriptions/listen error: "+reason)
+	}
 	switch cfg.Transport {
 	case TransportStdio, "": // stdio is the default
 		if cfg.Command == "" {
@@ -229,7 +297,7 @@ func (m *Mcp) dial(ctx context.Context, cfg ConnectConfig) (*mcp.ClientSession, 
 		}
 		transport = &mcp.StreamableClientTransport{
 			Endpoint:   cfg.URL,
-			HTTPClient: headerClient(cfg.Headers),
+			HTTPClient: headerClient(cfg.Headers, onListenEnd),
 		}
 	case TransportSSE:
 		if cfg.URL == "" {
@@ -237,7 +305,7 @@ func (m *Mcp) dial(ctx context.Context, cfg ConnectConfig) (*mcp.ClientSession, 
 		}
 		transport = &mcp.SSEClientTransport{
 			Endpoint:   cfg.URL,
-			HTTPClient: headerClient(cfg.Headers),
+			HTTPClient: headerClient(cfg.Headers, onListenEnd),
 		}
 	default:
 		return nil, nil, fmt.Errorf("unknown transport %q", cfg.Transport)

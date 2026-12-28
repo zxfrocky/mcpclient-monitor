@@ -49,7 +49,7 @@ func TestHeaderCasePreserved(t *testing.T) {
 		_, _ = c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
 	}()
 
-	client := headerClient(map[string]string{"region_id": "region_001"})
+	client := headerClient(map[string]string{"region_id": "region_001"}, nil)
 	req, err := http.NewRequest(http.MethodPost, "http://"+ln.Addr().String()+"/mcp", strings.NewReader("{}"))
 	if err != nil {
 		t.Fatal(err)
