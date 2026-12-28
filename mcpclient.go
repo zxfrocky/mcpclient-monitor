@@ -162,9 +162,17 @@ type headerRoundTripper struct {
 	headers map[string]string
 }
 
+// RoundTrip adds the configured headers to every request. Header names are
+// written exactly as configured: unlike Header.Set, which canonicalizes the
+// name (region_id -> Region_id), the map entry is written directly, so the
+// case the user typed is the case that goes on the wire.
 func (h headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	for k, v := range h.headers {
-		req.Header.Set(k, v)
+		if canonical := http.CanonicalHeaderKey(k); canonical != k {
+			// Drop the canonical spelling so the header is not sent twice.
+			delete(req.Header, canonical)
+		}
+		req.Header[k] = []string{v}
 	}
 	return h.base.RoundTrip(req)
 }
