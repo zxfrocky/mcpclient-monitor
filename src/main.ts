@@ -69,6 +69,26 @@ function addLog(line: string) {
 // ---------------------------------------------------------------------------
 // Connection
 
+// Parse the headers textarea. Accepts both ASCII ":" and full-width "："
+// separators; lines that match neither are reported in `bad` so the caller
+// can warn instead of silently dropping them.
+function parseHeaders(): { headers: Record<string, string>; bad: string[] } {
+  const headers: Record<string, string> = {};
+  const bad: string[] = [];
+  for (const raw of $<HTMLTextAreaElement>("#http-headers").value.split("\n")) {
+    const line = raw.trim();
+    if (!line) continue;
+    const idxs = [line.indexOf(":"), line.indexOf("：")].filter((i) => i >= 0);
+    if (idxs.length > 0) {
+      const idx = Math.min(...idxs);
+      headers[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
+    } else {
+      bad.push(line);
+    }
+  }
+  return { headers, bad };
+}
+
 function currentConfig() {
   if (state.transport === "stdio") {
     return {
@@ -78,15 +98,10 @@ function currentConfig() {
       env: $<HTMLTextAreaElement>("#stdio-env").value.split("\n").map((l) => l.trim()).filter(Boolean),
     };
   }
-  const headers: Record<string, string> = {};
-  for (const line of $<HTMLTextAreaElement>("#http-headers").value.split("\n")) {
-    const idx = line.indexOf(":");
-    if (idx > 0) headers[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
-  }
   return {
     transport: state.transport,
     url: $<HTMLInputElement>("#http-url").value.trim(),
-    headers,
+    headers: parseHeaders().headers,
   };
 }
 
@@ -133,6 +148,9 @@ function setConnected(info: { name: string; version: string; protocolVersion: st
   $<HTMLButtonElement>("#connect-btn").disabled = !!info;
   $<HTMLButtonElement>("#disconnect-btn").disabled = !info;
   $<HTMLButtonElement>("#refresh-tools-btn").disabled = !info;
+  // Header changes only take effect on the next connect; say so while a
+  // session is live.
+  show($("#headers-note"), info != null && state.transport !== "stdio");
 
   const card = $("#server-card");
   card.classList.toggle("muted-card", !info);
@@ -157,6 +175,14 @@ function setConnected(info: { name: string; version: string; protocolVersion: st
 async function connect() {
   const cfg = currentConfig();
   saveConfig();
+  // Headers are captured at connect time: log what was parsed so a bad line
+  // (or a header added while already connected) is visible instead of silent.
+  if (cfg.transport !== "stdio") {
+    const { headers, bad } = parseHeaders();
+    const names = Object.keys(headers);
+    addLog(names.length > 0 ? `sending custom headers: ${names.join(", ")}` : "no custom headers parsed");
+    for (const line of bad) addLog(`ignored header line (expected "Header: Value"): ${line}`);
+  }
   const errBox = $("#connect-error");
   show(errBox, false);
   const btn = $<HTMLButtonElement>("#connect-btn");

@@ -11,3 +11,4 @@ mygo_windows_*.syso
 # OS junk
 Thumbs.db
 .DS_Store
+.idea/
