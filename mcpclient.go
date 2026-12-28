@@ -74,12 +74,12 @@ type ContentBlock struct {
 
 // CallResult is the outcome of one tool call.
 type CallResult struct {
-	ToolName         string         `json:"toolName"`
-	IsError          bool           `json:"isError"`
-	Content          []ContentBlock `json:"content"`
-	Structured       any            `json:"structured,omitempty"`
-	DurationMS       int64          `json:"durationMs"`
-	Raw              string         `json:"raw"`
+	ToolName   string         `json:"toolName"`
+	IsError    bool           `json:"isError"`
+	Content    []ContentBlock `json:"content"`
+	Structured any            `json:"structured,omitempty"`
+	DurationMS int64          `json:"durationMs"`
+	Raw        string         `json:"raw"`
 }
 
 // ResourceInfo is a resource offered by the server.
@@ -134,14 +134,33 @@ var (
 	PromptsChanged = mygo.NewEvent[struct{}]("promptsChanged")
 	// ServerLog is emitted for logging/message notifications.
 	ServerLog = mygo.NewEvent[string]("serverLog")
+	// StatusChanged is emitted when the connection changes on its own: the
+	// watch loop reconnected after the server went away, or gave up (stdio).
+	// The payload is the new server info, or nil when there is no session.
+	StatusChanged = mygo.NewEvent[*ServerInfo]("statusChanged")
+)
+
+// Watch loop tuning: how often to probe a quiet session with tools/list
+// (the subscriptions/listen stream can end silently), how long a reconnect
+// handshake may take, and the reconnect backoff bounds. The backoff resets
+// once a session has stayed up this long. Variables (not constants) so
+// tests can tighten them.
+var (
+	watchProbeEvery   = 30 * time.Second
+	watchProbeTimeout = 10 * time.Second
+	watchDialTimeout  = 30 * time.Second
+	watchMinBackoff   = time.Second
+	watchMaxBackoff   = 15 * time.Second
+	watchStableFor    = 30 * time.Second
 )
 
 // Mcp is the MCP client service the page calls.
 type Mcp struct {
 	mu         sync.Mutex
 	session    *mcp.ClientSession
-	client     *mcp.Client
 	info       *ServerInfo
+	cfg        *ConnectConfig // config of the current session, for reconnects
+	gen        int            // session generation; bumped on every change
 	connecting bool
 	window     *mygo.Window
 }
@@ -177,6 +196,85 @@ func (h headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 	return h.base.RoundTrip(req)
 }
 
+// dial builds a transport from cfg and runs the MCP handshake. It touches no
+// Mcp state, so both Connect and the watch loop's reconnects can call it.
+func (m *Mcp) dial(ctx context.Context, cfg ConnectConfig) (*mcp.ClientSession, *ServerInfo, error) {
+	var transport mcp.Transport
+	switch cfg.Transport {
+	case TransportStdio, "": // stdio is the default
+		if cfg.Command == "" {
+			return nil, nil, fmt.Errorf("stdio transport needs a command")
+		}
+		cmd := exec.Command(cfg.Command, cfg.Args...)
+		cmd.Env = append(os.Environ(), cfg.Env...)
+		// The MCP spec makes a stdio server's stderr its logging channel;
+		// surface it in the log pane instead of discarding it.
+		if stderr, err := cmd.StderrPipe(); err == nil {
+			go func() {
+				sc := bufio.NewScanner(stderr)
+				for sc.Scan() {
+					m.emitVal(ServerLog, "[stderr] "+sc.Text())
+				}
+			}()
+		}
+		transport = &mcp.CommandTransport{Command: cmd}
+	case TransportHTTP:
+		if cfg.URL == "" {
+			return nil, nil, fmt.Errorf("http transport needs a URL")
+		}
+		transport = &mcp.StreamableClientTransport{
+			Endpoint:   cfg.URL,
+			HTTPClient: headerClient(cfg.Headers),
+		}
+	case TransportSSE:
+		if cfg.URL == "" {
+			return nil, nil, fmt.Errorf("sse transport needs a URL")
+		}
+		transport = &mcp.SSEClientTransport{
+			Endpoint:   cfg.URL,
+			HTTPClient: headerClient(cfg.Headers),
+		}
+	default:
+		return nil, nil, fmt.Errorf("unknown transport %q", cfg.Transport)
+	}
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "mcpclient-monitor", Version: "0.1.0"}, &mcp.ClientOptions{
+		ToolListChangedHandler:     func(context.Context, *mcp.ToolListChangedRequest) { m.emit(ToolsChanged) },
+		PromptListChangedHandler:   func(context.Context, *mcp.PromptListChangedRequest) { m.emit(PromptsChanged) },
+		ResourceListChangedHandler: func(context.Context, *mcp.ResourceListChangedRequest) { m.emit(ResourcesChanged) },
+		LoggingMessageHandler: func(_ context.Context, req *mcp.LoggingMessageRequest) {
+			m.emitVal(ServerLog, formatLogData(req.Params.Level, req.Params.Data))
+		},
+	})
+	// On the 2026-07-28 protocol the SDK opens the subscriptions/listen
+	// stream by itself during Connect (for every list-changed handler the
+	// server declared support for), so a reconnect restores subscriptions
+	// with no extra work here.
+	session, err := client.Connect(ctx, transport, nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("connect: %w", err)
+	}
+
+	init := session.InitializeResult()
+	info := &ServerInfo{
+		ProtocolVersion: init.ProtocolVersion,
+		Instructions:    init.Instructions,
+		Transport:       string(cfg.Transport),
+		ConnectedAt:     time.Now().Format(time.RFC3339),
+	}
+	if init.ServerInfo != nil {
+		info.Name = init.ServerInfo.Name
+		info.Version = init.ServerInfo.Version
+	}
+	if info.Name == "" {
+		info.Name = "(unnamed server)"
+	}
+	if info.Transport == "" {
+		info.Transport = string(TransportStdio)
+	}
+	return session, info, nil
+}
+
 // Connect starts a session with the server described by cfg. The handshake
 // runs without the lock, so a hung server freezes only this call, not the
 // rest of the service.
@@ -199,81 +297,147 @@ func (m *Mcp) Connect(ctx context.Context, cfg ConnectConfig) (*ServerInfo, erro
 		m.mu.Unlock()
 	}()
 
-	var transport mcp.Transport
-	switch cfg.Transport {
-	case TransportStdio, "": // stdio is the default
-		if cfg.Command == "" {
-			return nil, fmt.Errorf("stdio transport needs a command")
-		}
-		cmd := exec.Command(cfg.Command, cfg.Args...)
-		cmd.Env = append(os.Environ(), cfg.Env...)
-		// The MCP spec makes a stdio server's stderr its logging channel;
-		// surface it in the log pane instead of discarding it.
-		if stderr, err := cmd.StderrPipe(); err == nil {
-			go func() {
-				sc := bufio.NewScanner(stderr)
-				for sc.Scan() {
-					m.emitVal(ServerLog, "[stderr] "+sc.Text())
-				}
-			}()
-		}
-		transport = &mcp.CommandTransport{Command: cmd}
-	case TransportHTTP:
-		if cfg.URL == "" {
-			return nil, fmt.Errorf("http transport needs a URL")
-		}
-		transport = &mcp.StreamableClientTransport{
-			Endpoint:   cfg.URL,
-			HTTPClient: headerClient(cfg.Headers),
-		}
-	case TransportSSE:
-		if cfg.URL == "" {
-			return nil, fmt.Errorf("sse transport needs a URL")
-		}
-		transport = &mcp.SSEClientTransport{
-			Endpoint:   cfg.URL,
-			HTTPClient: headerClient(cfg.Headers),
-		}
-	default:
-		return nil, fmt.Errorf("unknown transport %q", cfg.Transport)
-	}
-
-	client := mcp.NewClient(&mcp.Implementation{Name: "mcpclient-monitor", Version: "0.1.0"}, &mcp.ClientOptions{
-		ToolListChangedHandler:     func(context.Context, *mcp.ToolListChangedRequest) { m.emit(ToolsChanged) },
-		PromptListChangedHandler:   func(context.Context, *mcp.PromptListChangedRequest) { m.emit(PromptsChanged) },
-		ResourceListChangedHandler: func(context.Context, *mcp.ResourceListChangedRequest) { m.emit(ResourcesChanged) },
-		LoggingMessageHandler: func(_ context.Context, req *mcp.LoggingMessageRequest) {
-			m.emitVal(ServerLog, formatLogData(req.Params.Level, req.Params.Data))
-		},
-	})
-	session, err := client.Connect(ctx, transport, nil)
+	session, info, err := m.dial(ctx, cfg)
 	if err != nil {
-		return nil, fmt.Errorf("connect: %w", err)
-	}
-
-	init := session.InitializeResult()
-	info := &ServerInfo{
-		ProtocolVersion: init.ProtocolVersion,
-		Instructions:    init.Instructions,
-		Transport:       string(cfg.Transport),
-		ConnectedAt:     time.Now().Format(time.RFC3339),
-	}
-	if init.ServerInfo != nil {
-		info.Name = init.ServerInfo.Name
-		info.Version = init.ServerInfo.Version
-	}
-	if info.Name == "" {
-		info.Name = "(unnamed server)"
-	}
-	if info.Transport == "" {
-		info.Transport = string(TransportStdio)
+		return nil, err
 	}
 	m.mu.Lock()
+	m.gen++ // invalidates any watch loop of an earlier session
 	m.session = session
-	m.client = client
 	m.info = info
+	saved := cfg
+	m.cfg = &saved
 	m.mu.Unlock()
+	go m.watch(m.gen, saved)
 	return info, nil
+}
+
+// watch keeps an eye on the session with generation gen and reconnects when
+// the server goes away. A server restart invalidates the session (and its
+// subscriptions/listen stream): every request then fails, so the session is
+// rebuilt from the saved config — Connect re-opens subscriptions/listen on
+// the new session by itself. stdio servers are not respawned; the watch just
+// reports the loss. The loop exits as soon as m.gen moves past gen, i.e. the
+// session was disconnected or replaced by a new Connect.
+func (m *Mcp) watch(gen int, cfg ConnectConfig) {
+	backoff := watchMinBackoff
+	for {
+		m.mu.Lock()
+		session := m.session
+		cur := m.gen
+		m.mu.Unlock()
+		if cur != gen || session == nil {
+			return
+		}
+		started := time.Now()
+
+		reason := m.awaitFailure(session, gen)
+		if reason == "" {
+			return // superseded: disconnected or replaced
+		}
+		m.emitVal(ServerLog, "connection lost: "+reason)
+
+		// Drop the dead session first so the page shows the outage and
+		// calls fail fast instead of hanging on a broken session.
+		m.mu.Lock()
+		if m.gen == gen {
+			m.session = nil
+			m.info = nil
+			m.cfg = nil
+		}
+		m.mu.Unlock()
+		m.emitVal(StatusChanged, (*ServerInfo)(nil))
+		// Not under the lock: Close waits for notification handlers, and
+		// the handlers take the same lock to emit their events.
+		_ = session.Close()
+
+		if cfg.Transport == TransportStdio || cfg.Transport == "" {
+			// A local command that exited is not respawned automatically.
+			return
+		}
+
+		if time.Since(started) >= watchStableFor {
+			backoff = watchMinBackoff
+		}
+		for {
+			m.mu.Lock()
+			cur := m.gen
+			m.mu.Unlock()
+			if cur != gen {
+				return
+			}
+			m.emitVal(ServerLog, fmt.Sprintf("reconnecting in %s ...", backoff))
+			time.Sleep(backoff)
+			m.mu.Lock()
+			cur = m.gen
+			m.mu.Unlock()
+			if cur != gen {
+				return
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), watchDialTimeout)
+			session2, info2, err := m.dial(ctx, cfg)
+			cancel()
+			if err != nil {
+				m.emitVal(ServerLog, fmt.Sprintf("reconnect failed: %v", err))
+				backoff = min(backoff*2, watchMaxBackoff)
+				continue
+			}
+			m.mu.Lock()
+			if m.gen != gen {
+				m.mu.Unlock()
+				_ = session2.Close()
+				return
+			}
+			m.session = session2
+			m.info = info2
+			saved := cfg
+			m.cfg = &saved
+			m.mu.Unlock()
+			m.emitVal(ServerLog, fmt.Sprintf("reconnected to %s %s", info2.Name, info2.Version))
+			m.emitVal(StatusChanged, info2)
+			break // back to watching the new session
+		}
+	}
+}
+
+// awaitFailure blocks until the session looks broken, probing a quiet
+// session with tools/list every watchProbeEvery (the subscriptions/listen
+// stream can end without failing the connection, and a refused POST does
+// not either). It returns the failure reason, or "" when the watch was
+// superseded (session replaced or disconnected).
+func (m *Mcp) awaitFailure(session *mcp.ClientSession, gen int) string {
+	waitDone := make(chan error, 1)
+	go func() { waitDone <- session.Wait() }()
+	probe := time.NewTicker(watchProbeEvery)
+	defer probe.Stop()
+	for {
+		select {
+		case err := <-waitDone:
+			m.mu.Lock()
+			cur := m.gen
+			m.mu.Unlock()
+			if cur != gen {
+				return ""
+			}
+			if err == nil {
+				return "connection closed by server"
+			}
+			return err.Error()
+		case <-probe.C:
+			m.mu.Lock()
+			cur := m.gen
+			m.mu.Unlock()
+			if cur != gen {
+				return ""
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), watchProbeTimeout)
+			_, err := session.ListTools(ctx, nil)
+			cancel()
+			if err != nil {
+				return fmt.Sprintf("probe failed: %v", err)
+			}
+		}
+	}
 }
 
 // Disconnect closes the session, if any. The lock is not held while the
@@ -283,8 +447,9 @@ func (m *Mcp) Disconnect() error {
 	m.mu.Lock()
 	session := m.session
 	m.session = nil
-	m.client = nil
 	m.info = nil
+	m.cfg = nil
+	m.gen++ // stops the watch loop
 	m.mu.Unlock()
 	if session == nil {
 		return nil

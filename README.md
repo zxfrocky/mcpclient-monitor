@@ -68,6 +68,16 @@ npm run build      # 打包发布版(嵌入前端)
 |---|---|
 | `toolsChanged` / `resourcesChanged` / `promptsChanged` | 服务器主动通知列表变化 → 自动重新拉取对应列表 |
 | `serverLog` | 服务器 `logging/message` 通知 + stdio stderr,逐行进 Log 面板 |
+| `statusChanged` | 连接自愈:断线自动重连成功(携带新的服务器信息)或连接丢失(stdio 服务器退出,携带 null) |
+
+## 断线自愈(watch 循环,`mcpclient.go`)
+
+连接成功后启动 watch 循环,应对服务器重启(旧会话连同 `subscriptions/listen` 流整体失效):
+
+- **检测**:`session.Wait()`(连接被服务器关闭/失败时返回)+ 每 30s 用 `tools/list` 探活(`subscriptions/listen` 流可能静默结束,且连接被拒的 POST 不会打断连接)。
+- **恢复**:检测到失败后丢弃旧会话(界面先显示断开、调用快速失败),按保存的连接配置整体重建——官方 SDK 在 `Connect` 时会自动重开 `subscriptions/listen` 订阅,无需额外处理。重连带指数退避(1s 起、上限 15s,会话稳定 30s 后重置)。
+- **stdio 不自动重启**:本地命令退出只报告丢失,不 respawn。
+- **事件**:全过程在 Log 面板留痕(`connection lost: ...`、`reconnecting in ...`、`reconnected to ...`),重连成功发 `statusChanged` 让界面刷新。
 
 ## 前端逻辑(`src/main.ts`)
 

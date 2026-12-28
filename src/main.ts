@@ -211,6 +211,13 @@ async function disconnect() {
   } catch (err) {
     addLog(`disconnect failed: ${String(err)}`);
   }
+  clearLists();
+}
+
+// Clear the fetched lists and flip the UI to disconnected (used by both the
+// manual disconnect and the watch loop's statusChanged(null) on connection
+// loss).
+function clearLists() {
   state.tools = [];
   state.resources = [];
   state.prompts = [];
@@ -789,6 +796,18 @@ events.promptsChanged.on(() => {
   void refreshPrompts();
 });
 events.serverLog.on((line) => addLog(`server: ${line}`));
+// The watch loop reconnected after the server went away (restart), or gave
+// up (stdio server exited). Refresh everything on reconnect.
+events.statusChanged.on((info) => {
+  if (info) {
+    addLog(`auto-reconnected to ${info.name} ${info.version}`);
+    setConnected(info);
+    void refreshAll();
+  } else {
+    addLog("connection lost");
+    clearLists();
+  }
+});
 
 // Boot: restore the saved config and whatever session state Go still has.
 loadConfig();

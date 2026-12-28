@@ -155,4 +155,10 @@ export const events = {
   promptsChanged: event<{}>("promptsChanged"),
   /** ServerLog is emitted for logging/message notifications. */
   serverLog: event<string>("serverLog"),
+  /**
+   * StatusChanged is emitted when the connection changes on its own: the
+   * watch loop reconnected after the server went away, or gave up (stdio).
+   * The payload is the new server info, or nil when there is no session.
+   */
+  statusChanged: event<ServerInfo | null>("statusChanged"),
 } as const;
