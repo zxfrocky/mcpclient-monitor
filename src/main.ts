@@ -102,6 +102,7 @@ function currentConfig() {
     transport: state.transport,
     url: $<HTMLInputElement>("#http-url").value.trim(),
     headers: parseHeaders().headers,
+    probeIntervalSec: Number($<HTMLSelectElement>("#probe-interval").value) || 0,
   };
 }
 
@@ -124,6 +125,9 @@ function loadConfig() {
       $<HTMLTextAreaElement>("#http-headers").value = Object.entries(saved.headers)
         .map(([k, v]) => `${k}: ${v}`)
         .join("\n");
+    }
+    if (typeof saved.probeIntervalSec === "number" && [0, 30, 60].includes(saved.probeIntervalSec)) {
+      $<HTMLSelectElement>("#probe-interval").value = String(saved.probeIntervalSec);
     }
   } catch {
     /* ignore bad saved state */
@@ -182,6 +186,7 @@ async function connect() {
     const names = Object.keys(headers);
     addLog(names.length > 0 ? `sending custom headers: ${names.join(", ")}` : "no custom headers parsed");
     for (const line of bad) addLog(`ignored header line (expected "Header: Value"): ${line}`);
+    addLog(cfg.probeIntervalSec > 0 ? `liveness probe: tools/list every ${cfg.probeIntervalSec}s` : "liveness probe: off");
   }
   const errBox = $("#connect-error");
   show(errBox, false);

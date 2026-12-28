@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/http"
 	"testing"
@@ -35,16 +36,25 @@ func newWatchTestServer(t *testing.T, addr string) (net.Listener, *http.Server) 
 // TestWatchReconnectsAfterServerRestart verifies the watch loop: when the
 // server restarts (old session invalid, subscriptions/listen stream gone),
 // the monitor detects the failure and reconnects on its own, leaving a
-// working session behind.
+// working session behind. Runs once with the tools/list probe enabled and
+// once with it off (the default): the transport's own failure signals must
+// catch a restart even without probing.
 func TestWatchReconnectsAfterServerRestart(t *testing.T) {
+	for _, probeSec := range []int{1, 0} {
+		t.Run(fmt.Sprintf("probe=%ds", probeSec), func(t *testing.T) {
+			watchReconnectAfterRestart(t, probeSec)
+		})
+	}
+}
+
+func watchReconnectAfterRestart(t *testing.T, probeSec int) {
 	// Tighten the watch timings for the test; restore them after.
-	oldProbe, oldMin, oldMax, oldStable := watchProbeEvery, watchMinBackoff, watchMaxBackoff, watchStableFor
-	watchProbeEvery = 300 * time.Millisecond
+	oldMin, oldMax, oldStable := watchMinBackoff, watchMaxBackoff, watchStableFor
 	watchMinBackoff = 100 * time.Millisecond
 	watchMaxBackoff = 400 * time.Millisecond
 	watchStableFor = time.Second
 	defer func() {
-		watchProbeEvery, watchMinBackoff, watchMaxBackoff, watchStableFor = oldProbe, oldMin, oldMax, oldStable
+		watchMinBackoff, watchMaxBackoff, watchStableFor = oldMin, oldMax, oldStable
 	}()
 
 	ln, srv := newWatchTestServer(t, "127.0.0.1:0")
@@ -53,9 +63,10 @@ func TestWatchReconnectsAfterServerRestart(t *testing.T) {
 
 	m := newMcp()
 	info, err := m.Connect(context.Background(), ConnectConfig{
-		Transport: TransportHTTP,
-		URL:       url,
-		Headers:   map[string]string{"region_id": "region_001"},
+		Transport:        TransportHTTP,
+		URL:              url,
+		Headers:          map[string]string{"region_id": "region_001"},
+		ProbeIntervalSec: probeSec,
 	})
 	if err != nil {
 		t.Fatalf("connect: %v", err)

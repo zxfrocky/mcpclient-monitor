@@ -28,6 +28,14 @@ export interface ConnectConfig {
   url?: string;
   /** Headers are extra HTTP headers for the http and sse transports. */
   headers?: Record<string, string>;
+  /**
+   * ProbeIntervalSec is how often, in seconds, to probe a quiet session
+   * with tools/list as a liveness check while connected. 0 (the default)
+   * disables the probe: connection loss is then detected only by the
+   * transport's own failure signals, which can be slower and can miss a
+   * silently dropped subscriptions/listen stream.
+   */
+  probeIntervalSec?: number;
 }
 
 /** ContentBlock is one content item of a tool result or prompt message. */

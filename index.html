@@ -42,7 +42,14 @@
               <label>Headers <span class="hint">Header: Value, one per line</span>
                 <textarea id="http-headers" rows="3" spellcheck="false" placeholder="Authorization: Bearer ..."></textarea>
               </label>
-              <p class="hint hidden" id="headers-note">Headers apply on the next connect.</p>
+              <label>Probe <span class="hint">tools/list liveness check</span>
+                <select id="probe-interval" autocomplete="off">
+                  <option value="0" selected>Off</option>
+                  <option value="30">Every 30s</option>
+                  <option value="60">Every 60s</option>
+                </select>
+              </label>
+              <p class="hint hidden" id="headers-note">These settings apply on the next connect.</p>
             </div>
             <div class="row">
               <button type="submit" id="connect-btn" class="primary">Connect</button>

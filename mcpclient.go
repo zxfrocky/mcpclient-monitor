@@ -43,6 +43,12 @@ type ConnectConfig struct {
 	URL string `json:"url,omitempty"`
 	// Headers are extra HTTP headers for the http and sse transports.
 	Headers map[string]string `json:"headers,omitempty"`
+	// ProbeIntervalSec is how often, in seconds, to probe a quiet session
+	// with tools/list as a liveness check while connected. 0 (the default)
+	// disables the probe: connection loss is then detected only by the
+	// transport's own failure signals, which can be slower and can miss a
+	// silently dropped subscriptions/listen stream.
+	ProbeIntervalSec int `json:"probeIntervalSec,omitempty"`
 }
 
 // ServerInfo describes the connected server.
@@ -140,13 +146,12 @@ var (
 	StatusChanged = mygo.NewEvent[*ServerInfo]("statusChanged")
 )
 
-// Watch loop tuning: how often to probe a quiet session with tools/list
-// (the subscriptions/listen stream can end silently), how long a reconnect
-// handshake may take, and the reconnect backoff bounds. The backoff resets
-// once a session has stayed up this long. Variables (not constants) so
-// tests can tighten them.
+// Watch loop tuning: how long a probe request and a reconnect handshake may
+// take, and the reconnect backoff bounds. The backoff resets once a session
+// has stayed up this long. The probe interval itself is per connection
+// (ConnectConfig.ProbeIntervalSec). Variables (not constants) so tests can
+// tighten them.
 var (
-	watchProbeEvery   = 30 * time.Second
 	watchProbeTimeout = 10 * time.Second
 	watchDialTimeout  = 30 * time.Second
 	watchMinBackoff   = time.Second
@@ -331,7 +336,13 @@ func (m *Mcp) watch(gen int, cfg ConnectConfig) {
 		}
 		started := time.Now()
 
-		reason := m.awaitFailure(session, gen)
+		// The probe interval comes from the connection config; 0 disables
+		// the probe, leaving connection-failure signals as the only detector.
+		var probeEvery time.Duration
+		if cfg.ProbeIntervalSec > 0 {
+			probeEvery = time.Duration(cfg.ProbeIntervalSec) * time.Second
+		}
+		reason := m.awaitFailure(session, gen, probeEvery)
 		if reason == "" {
 			return // superseded: disconnected or replaced
 		}
@@ -400,15 +411,29 @@ func (m *Mcp) watch(gen int, cfg ConnectConfig) {
 	}
 }
 
-// awaitFailure blocks until the session looks broken, probing a quiet
-// session with tools/list every watchProbeEvery (the subscriptions/listen
-// stream can end without failing the connection, and a refused POST does
-// not either). It returns the failure reason, or "" when the watch was
-// superseded (session replaced or disconnected).
-func (m *Mcp) awaitFailure(session *mcp.ClientSession, gen int) string {
+// awaitFailure blocks until the session looks broken. With probeEvery > 0 it
+// probes a quiet session with tools/list at that interval (the
+// subscriptions/listen stream can end without failing the connection, and a
+// refused POST does not either); with probeEvery == 0 it relies on
+// session.Wait alone. It returns the failure reason, or "" when the watch
+// was superseded (session replaced or disconnected).
+func (m *Mcp) awaitFailure(session *mcp.ClientSession, gen int, probeEvery time.Duration) string {
 	waitDone := make(chan error, 1)
 	go func() { waitDone <- session.Wait() }()
-	probe := time.NewTicker(watchProbeEvery)
+	if probeEvery <= 0 {
+		err := <-waitDone
+		m.mu.Lock()
+		cur := m.gen
+		m.mu.Unlock()
+		if cur != gen {
+			return ""
+		}
+		if err == nil {
+			return "connection closed by server"
+		}
+		return err.Error()
+	}
+	probe := time.NewTicker(probeEvery)
 	defer probe.Stop()
 	for {
 		select {
